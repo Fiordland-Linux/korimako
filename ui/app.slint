@@ -140,6 +140,17 @@ export global App {
     in-out property <bool> menu-in-queue;
     in-out property <bool> menu-liked;
 
+    in-out property <bool> blend: true;
+    in-out property <bool> classic-crossfade: false;
+    in-out property <bool> blending: false;
+    in-out property <string> blend-from: "";
+    in-out property <string> blend-to: "";
+    in-out property <image> blend-to-cover;
+    in-out property <image> blend-to-backdrop;
+    in-out property <image> blend-frame;
+    in-out property <string> transition-kind: "";
+    in-out property <float> transition-progress: 0;
+
     in-out property <bool> dialog-open;
     in-out property <string> dialog-title;
     in-out property <string> dialog-text;
@@ -189,6 +200,8 @@ export global App {
     callback set-viz(bool);
     callback seek-to(float);
     callback set-autoplay(bool);
+    callback set-blend(bool);
+    callback set-classic-crossfade(bool);
     callback clear-history();
     callback lastfm-connect();
     callback lastfm-disconnect();
@@ -1447,6 +1460,32 @@ horizontal-stretch: 0;
                         }
                     }
                     SettingRow {
+                        icon: Icon.graphic-eq;
+                        title: "AutoMix";
+                        text: "Smooth transitions using beat, key, and 3-band EQ";
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Switch {
+                                checked: App.blend;
+                                toggled => { App.set-blend(!App.blend); }
+                            }
+                        }
+                    }
+                    SettingRow {
+                        icon: Icon.tune;
+                        title: "Classic crossfade";
+                        text: "Use a simple 6s overlap instead of AutoMix";
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Switch {
+                                checked: App.classic-crossfade;
+                                toggled => { App.set-classic-crossfade(!App.classic-crossfade); }
+                            }
+                        }
+                    }
+                    SettingRow {
                         icon: Icon.download-done;
                         title: "Stream helper";
                         text: App.ytdlp ? "yt-dlp found. Full songs unlocked" : App.ytdlp-note;
@@ -1877,7 +1916,7 @@ component NowPlaying inherits Rectangle {
     property <length> side: lyr ? max(460px, self.width * 0.5) : min(460px, self.width * 0.38);
     property <length> art: max(160px, min((wide ? self.width - side - 140px : self.width - 80px) * 0.62, self.height - 520px, 420px));
     background: Theme.surface;
-    animate background { duration: 600ms; }
+    animate background { duration: App.blending ? 0ms : 600ms; }
     Image {
         width: parent.width;
         height: parent.height;
@@ -1885,6 +1924,13 @@ component NowPlaying inherits Rectangle {
         image-fit: cover;
         opacity: 1;
         animate opacity { duration: 600ms; }
+    }
+    if App.blending && App.blend-to-backdrop.width > 0: Image {
+        width: parent.width;
+        height: parent.height;
+        source: App.blend-to-backdrop;
+        image-fit: cover;
+        opacity: App.transition-progress;
     }
     Rectangle {
         background: @linear-gradient(180deg, Theme.surface.with-alpha(0.35) 0%, Theme.surface.with-alpha(0.15) 45%, Theme.surface.with-alpha(0.7) 100%);
@@ -1935,7 +1981,7 @@ component NowPlaying inherits Rectangle {
                     radius: art / 2 + 10px;
                     reach: 50px;
                 }
-                Cover {
+                if !App.blending || App.blend-frame.width == 0: Cover {
                     width: art;
                     height: art;
                     radius: App.playing ? art / 2 : 32px;
@@ -1944,8 +1990,12 @@ component NowPlaying inherits Rectangle {
                     transform-scale-x: App.playing ? 100% + App.bass * 3% : 90%;
                     transform-scale-y: App.playing ? 100% + App.bass * 3% : 90%;
                     animate transform-scale-x, transform-scale-y { duration: 120ms; }
-                    drop-shadow-blur: 40px;
-                    drop-shadow-color: #00000080;
+                }
+                if App.blending && App.blend-frame.width > 0: Image {
+                    width: art * 1.12;
+                    height: art * 1.12;
+                    source: App.blend-frame;
+                    image-fit: contain;
                 }
             }
             HorizontalLayout {
@@ -2393,23 +2443,6 @@ export component AppWindow inherits Window {
             y: App.has-track ? parent.height - self.height - 16px : parent.height + 24px;
             animate y { duration: 600ms; easing: Motion.spatial; }
         }
-        Rectangle {
-            x: (parent.width - self.width) / 2;
-            y: App.toast-visible ? mini.y - self.height - 16px + (App.has-track ? 0 : -16px) : parent.height + 10px;
-            animate y { duration: 450ms; easing: Motion.spatial; }
-            width: min(tt.preferred-width + 48px, parent.width - 64px);
-            height: 52px;
-            border-radius: 16px;
-            background: Theme.inverse-surface;
-            tt := Text {
-                text: App.toast;
-                color: Theme.inverse-on-surface;
-                font-size: 14px;
-                overflow: elide;
-                width: parent.width - 48px;
-                horizontal-alignment: center;
-            }
-        }
     }
 
     np := NowPlaying {
@@ -2418,6 +2451,55 @@ export component AppWindow inherits Window {
         visible: self.y < root.height;
         height: root.height;
         width: root.width;
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: App.blending && !App.toast-visible
+            ? (App.np-open ? 24px : root.height - 160px)
+            : root.height + 20px;
+        animate y { duration: 450ms; easing: Motion.spatial; }
+        width: min(bt.preferred-width + 64px, parent.width - 64px);
+        height: 44px;
+        border-radius: 22px;
+        background: Theme.primary-container;
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 18px;
+            spacing: 8px;
+            Ic {
+                glyph: Icon.graphic-eq;
+                size: 18px;
+                color: Theme.on-primary-container;
+            }
+            bt := Text {
+                text: "AutoMix" + (App.transition-kind != "" ? (" (" + App.transition-kind + ")") : "") + " · " + App.blend-from + " → " + App.blend-to;
+                color: Theme.on-primary-container;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: App.toast-visible
+            ? (App.np-open ? 24px : root.height - 168px)
+            : root.height + 20px;
+        animate y { duration: 450ms; easing: Motion.spatial; }
+        width: min(tt.preferred-width + 48px, parent.width - 64px);
+        height: 52px;
+        border-radius: 16px;
+        background: Theme.inverse-surface;
+        tt := Text {
+            text: App.toast;
+            color: Theme.inverse-on-surface;
+            font-size: 14px;
+            overflow: elide;
+            width: parent.width - 48px;
+            horizontal-alignment: center;
+        }
     }
 
     if App.menu-open: Menu { }

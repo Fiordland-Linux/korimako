@@ -16,7 +16,6 @@ pub mod mpris;
 #[path = "smtc.rs"]
 pub mod mpris;
 pub mod net;
-pub mod player;
 pub mod proxy;
 pub mod reco;
 pub mod secret;

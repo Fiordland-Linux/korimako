@@ -1,0 +1,29 @@
+[package]
+name = "automix"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "AutoMix-style beat-aware transition engine (analysis, planner, stretcher, mixer)"
+
+[dependencies]
+anyhow = "1"
+cpal = "0.15"
+crossbeam-channel = "0.5"
+ebur128 = "0.1"          # MIT
+hound = "3"              # Apache-2.0 (WAV I/O for the tools/tests)
+rtrb = "0.3"
+rubato = "0.16"
+rustfft = "6"            # MIT/Apache-2.0
+serde = { version = "1", features = ["derive"] }   # MIT/Apache-2.0
+serde_json = "1"         # MIT/Apache-2.0
+sha2 = "0.11"
+symphonia = { version = "0.5", features = ["all"] }
+
+[profile.dev]
+opt-level = 3
+[profile.test]
+opt-level = 3
+
+[[bin]]
+name = "automix-demo"
+path = "src/bin/demo.rs"
