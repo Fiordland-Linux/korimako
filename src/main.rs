@@ -21,7 +21,7 @@ use korimako::lyrics::Lyrics;
 use korimako::model::{Card, Collection, Kind, Shelf, Track, fmt_time};
 use korimako::mpris::{Ctl, Meta, Mpris};
 use korimako::net::{Hub, Net};
-use korimako::player::{Cmd, Evt, Player};
+use automix::player::{AutoMixPlayer as Player, PlayerCmd as Cmd, PlayerEvt as Evt};
 use korimako::viz::Viz;
 use korimako::{proxy, warp};
 use slint::{
@@ -172,6 +172,17 @@ struct St {
     discord: bool,
     discord_id: String,
     discord_tx: Option<tokio::sync::watch::Sender<korimako::discord::Want>>,
+    blend: bool,
+    classic_crossfade: bool,
+    blending: bool,
+    blend_prepped: bool,
+    blend_frames: Vec<(Vec<u8>, u32)>,
+    blend_images: Vec<Option<Image>>,
+    blend_last_idx: Option<usize>,
+    blend_last_color_p: f32,
+    cur_scheme: Option<material_colors::scheme::Scheme>,
+    next_scheme: Option<material_colors::scheme::Scheme>,
+    queued_next: Option<(Track, String)>,
 }
 
 thread_local! {
@@ -369,6 +380,7 @@ fn image(url: &str, size: u32, theme: bool) -> Image {
                 if let Some(sc) = scheme
                     && st(|s| s.cover_url == url && s.dynamic)
                 {
+                    st(|s| s.cur_scheme = Some(sc.clone()));
                     set_scheme(ui, &sc);
                 }
             });
@@ -390,6 +402,7 @@ fn request_theme(url: &str, size: u32) {
         let sc = art::scheme(art::source_color(&px));
         later(move |ui| {
             if st(|s| s.cover_url == url && s.dynamic) {
+                st(|s| s.cur_scheme = Some(sc.clone()));
                 set_scheme(ui, &sc);
             }
         });
@@ -428,11 +441,51 @@ fn set_scheme(ui: &AppWindow, s: &material_colors::scheme::Scheme) {
     t.set_inverse_on_surface(col(s.inverse_on_surface));
 }
 
+fn lerp_rgb(a: material_colors::color::Rgb, b: material_colors::color::Rgb, t: f32) -> slint::Color {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    slint::Color::from_rgb_u8(f(a.red, b.red), f(a.green, b.green), f(a.blue, b.blue))
+}
+
+fn set_scheme_lerp(
+    ui: &AppWindow,
+    a: &material_colors::scheme::Scheme,
+    b: &material_colors::scheme::Scheme,
+    t: f32,
+) {
+    let t = t.clamp(0.0, 1.0);
+    let th = ui.global::<Theme>();
+    th.set_surface(lerp_rgb(a.surface, b.surface, t));
+    th.set_surface_dim(lerp_rgb(a.surface_dim, b.surface_dim, t));
+    th.set_surface_container_lowest(lerp_rgb(a.surface_container_lowest, b.surface_container_lowest, t));
+    th.set_surface_container_low(lerp_rgb(a.surface_container_low, b.surface_container_low, t));
+    th.set_surface_container(lerp_rgb(a.surface_container, b.surface_container, t));
+    th.set_surface_container_high(lerp_rgb(a.surface_container_high, b.surface_container_high, t));
+    th.set_surface_container_highest(lerp_rgb(a.surface_container_highest, b.surface_container_highest, t));
+    th.set_on_surface(lerp_rgb(a.on_surface, b.on_surface, t));
+    th.set_on_surface_variant(lerp_rgb(a.on_surface_variant, b.on_surface_variant, t));
+    th.set_outline(lerp_rgb(a.outline, b.outline, t));
+    th.set_outline_variant(lerp_rgb(a.outline_variant, b.outline_variant, t));
+    th.set_primary(lerp_rgb(a.primary, b.primary, t));
+    th.set_on_primary(lerp_rgb(a.on_primary, b.on_primary, t));
+    th.set_primary_container(lerp_rgb(a.primary_container, b.primary_container, t));
+    th.set_on_primary_container(lerp_rgb(a.on_primary_container, b.on_primary_container, t));
+    th.set_secondary(lerp_rgb(a.secondary, b.secondary, t));
+    th.set_secondary_container(lerp_rgb(a.secondary_container, b.secondary_container, t));
+    th.set_on_secondary_container(lerp_rgb(a.on_secondary_container, b.on_secondary_container, t));
+    th.set_tertiary(lerp_rgb(a.tertiary, b.tertiary, t));
+    th.set_tertiary_container(lerp_rgb(a.tertiary_container, b.tertiary_container, t));
+    th.set_on_tertiary_container(lerp_rgb(a.on_tertiary_container, b.on_tertiary_container, t));
+    th.set_error(lerp_rgb(a.error, b.error, t));
+    th.set_inverse_surface(lerp_rgb(a.inverse_surface, b.inverse_surface, t));
+    th.set_inverse_on_surface(lerp_rgb(a.inverse_on_surface, b.inverse_on_surface, t));
+}
+
 fn default_scheme(ui: &AppWindow) {
     let (r, g, b) = DEFAULT_SOURCE;
     let mut s = art::scheme(material_colors::color::Rgb::new(r, g, b));
     s.surface = material_colors::color::Rgb::new(0x13, 0x13, 0x13);
     s.primary = material_colors::color::Rgb::new(r, g, b);
+    st(|st| st.cur_scheme = Some(s.clone()));
     set_scheme(ui, &s);
 }
 
@@ -1224,6 +1277,10 @@ fn start(ui: &AppWindow) {
     let Some(t) = st(|s| s.queue.get(s.pos).cloned()) else {
         return;
     };
+    begin_track(ui, t);
+}
+
+fn begin_track(ui: &AppWindow, t: Track) {
     let a = ui.global::<App>();
     let cover = if t.is_local() {
         t.cover.clone()
@@ -1242,6 +1299,14 @@ fn start(ui: &AppWindow) {
         s.listened = 0.0;
         s.last_p = 0.0;
         s.scrobbled = false;
+        s.blend_prepped = false;
+        s.blend_frames.clear();
+        s.blend_images.clear();
+        s.blend_last_idx = None;
+        s.blend_last_color_p = -1.0;
+        s.next_scheme = None;
+        s.queued_next = None;
+        s.blending = false;
     });
     a.set_has_track(true);
     a.set_cur_id(t.id.clone().into());
@@ -1276,7 +1341,15 @@ fn start(ui: &AppWindow) {
     }
     load_backdrop(&cover);
     frame_sync(ui);
-    ctx().player.send(Cmd::Load(stream_url(&t), 0.0));
+    a.set_blending(false);
+    a.set_blend_frame(Image::default());
+    a.set_blend_to_backdrop(Image::default());
+    a.set_transition_kind("".into());
+    ctx().player.send(Cmd::Load {
+        id: t.id.clone(),
+        source: stream_url(&t),
+        start_secs: 0.0,
+    });
     if !t.is_local() {
         ctx().lib.put(&t);
     }
@@ -1397,11 +1470,90 @@ fn prev(ui: &AppWindow) {
     start(ui);
 }
 
+/// Pre-render cookie9 blend frames, next-track color scheme, and blurred backdrop off the UI thread.
+fn prep_blend_assets(
+    cur_px: Option<SharedPixelBuffer<Rgba8Pixel>>,
+    next_px: Option<SharedPixelBuffer<Rgba8Pixel>>,
+    cover_url: String,
+) {
+    spawn(async move {
+        let (nb, nw, nh) = if let Some(n) = next_px {
+            (n.as_bytes().to_vec(), n.width(), n.height())
+        } else if let Some(px) = art::load(&ctx().hub.net().http, &cover_url, BIG).await {
+            (px.rgba, px.size, px.size)
+        } else {
+            return;
+        };
+        let nb_copy = nb.clone();
+        let (frames, next_sc, bd) = tokio::task::spawn_blocking(move || {
+            let frames = if let Some(c) = cur_px {
+                art::prerender_cookie9_frames(
+                    c.as_bytes(),
+                    c.width(),
+                    c.height(),
+                    &nb,
+                    nw,
+                    nh,
+                    300,
+                )
+            } else {
+                vec![]
+            };
+            let sc = art::scheme(art::source_color_wh(&nb_copy, nw, nh));
+            let bd = art::backdrop_wh(&nb_copy, nw, nh);
+            (frames, sc, bd)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                vec![],
+                art::scheme(material_colors::color::Rgb::new(0x8e, 0xc5, 0xff)),
+                art::Pixels {
+                    rgba: vec![0; 4],
+                    size: 1,
+                },
+            )
+        });
+        later(move |ui| {
+            let n = frames.len();
+            let bd_img = Image::from_rgba8(
+                SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&bd.rgba, bd.size, bd.size),
+            );
+            ui.global::<App>().set_blend_to_backdrop(bd_img);
+            st(|s| {
+                s.blend_frames = frames;
+                s.blend_images = vec![None; n];
+                s.blend_last_idx = None;
+                s.next_scheme = Some(next_sc);
+            });
+        });
+    });
+}
+
 fn on_evt(ui: &AppWindow, e: Evt) {
     let a = ui.global::<App>();
     match e {
         Evt::Pos(p) => {
             lfm_progress(p);
+            automix_progress();
+            // pre-convert up to 20 pre-rendered blend frames per tick before transition starts
+            st(|s| {
+                if !s.blending && !s.blend_frames.is_empty() {
+                    for _ in 0..20 {
+                        if let Some(idx) = s.blend_images.iter().position(|x| x.is_none()) {
+                            let (ref mut buf, sz) = s.blend_frames[idx];
+                            if !buf.is_empty() {
+                                s.blend_images[idx] = Some(Image::from_rgba8(
+                                    SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(buf, sz, sz),
+                                ));
+                                *buf = Vec::new();
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            });
             let (show, dur) = st(|s| {
                 s.cur_pos = p;
                 s.pos_at = Some(Instant::now());
@@ -1450,6 +1602,174 @@ fn on_evt(ui: &AppWindow, e: Evt) {
             });
             a.set_buffering(false);
             presence_update();
+        }
+        Evt::TransitionPlanned(p) => {
+            let kind_str = format!("{:?}", p.kind);
+            a.set_transition_kind(kind_str.into());
+            if let Some(cur) = st(|s| s.cur.clone()) {
+                a.set_blend_from(cur.title.into());
+            }
+            if let Some((nt, _)) = st(|s| s.queued_next.clone()) {
+                a.set_blend_to(nt.title.clone().into());
+                let cover = if nt.is_local() {
+                    nt.cover.clone()
+                } else {
+                    art::hires(&nt.cover, BIG)
+                };
+                let next_img = image(&cover, BIG, true);
+                a.set_blend_to_cover(next_img.clone());
+                let cur_px = a.get_cur_cover().to_rgba8();
+                let next_px = next_img.to_rgba8();
+                prep_blend_assets(cur_px, next_px, cover);
+            }
+        }
+        Evt::TransitionStart { kind, .. } => {
+            st(|s| {
+                s.blending = true;
+                s.blend_last_idx = None;
+                s.blend_last_color_p = -1.0;
+            });
+            a.set_blending(true);
+            a.set_transition_kind(format!("{kind:?}").into());
+            if let Some((nt, _)) = st(|s| s.queued_next.clone()) {
+                let cover = if nt.is_local() {
+                    nt.cover.clone()
+                } else {
+                    art::hires(&nt.cover, BIG)
+                };
+                let next_img = image(&cover, BIG, true);
+                a.set_blend_to_cover(next_img.clone());
+                if st(|s| s.blend_frames.is_empty() || s.next_scheme.is_none()) {
+                    let cur_px = a.get_cur_cover().to_rgba8();
+                    let next_px = next_img.to_rgba8();
+                    prep_blend_assets(cur_px, next_px, cover);
+                }
+            }
+        }
+        Evt::TransitionProgress(prog) => {
+            st(|s| s.blending = true);
+            a.set_blending(true);
+            a.set_transition_progress(prog);
+            let (img, schemes) = st(|s| {
+                let schemes = if (prog - s.blend_last_color_p).abs() >= 0.02 || prog >= 0.98 {
+                    s.blend_last_color_p = prog;
+                    s.cur_scheme.clone().zip(s.next_scheme.clone())
+                } else {
+                    None
+                };
+                let img = if s.blend_frames.is_empty() {
+                    None
+                } else {
+                    let idx = ((prog.clamp(0.0, 1.0) * (s.blend_frames.len() - 1) as f32).round() as usize)
+                        .min(s.blend_frames.len() - 1);
+                    if s.blend_last_idx == Some(idx) {
+                        None
+                    } else {
+                        s.blend_last_idx = Some(idx);
+                        if let Some(im) = &s.blend_images[idx] {
+                            Some(im.clone())
+                        } else {
+                            let (ref mut buf, sz) = s.blend_frames[idx];
+                            if buf.is_empty() {
+                                None
+                            } else {
+                                let im = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(buf, sz, sz));
+                                *buf = Vec::new();
+                                s.blend_images[idx] = Some(im.clone());
+                                Some(im)
+                            }
+                        }
+                    }
+                };
+                (img, schemes)
+            });
+            if let Some((sa, sb)) = schemes {
+                set_scheme_lerp(ui, &sa, &sb, prog);
+            }
+            if let Some(img) = img {
+                a.set_blend_frame(img);
+            }
+        }
+        Evt::Switched(_) => {
+            let final_sc = st(|s| {
+                s.blend_frames.clear();
+                s.blend_images.clear();
+                s.blend_last_idx = None;
+                let sc = s.next_scheme.take();
+                if let Some(ref c) = sc {
+                    s.cur_scheme = Some(c.clone());
+                }
+                sc
+            });
+            if let Some(sc) = final_sc {
+                set_scheme(ui, &sc);
+            }
+            let next_bd = a.get_blend_to_backdrop();
+            if next_bd.size().width > 0 {
+                a.set_backdrop(next_bd);
+            }
+            a.set_blend_to_backdrop(Image::default());
+            a.set_blend_frame(Image::default());
+            let next_info = st(|s| {
+                s.blending = false;
+                s.blend_prepped = false;
+                s.scrobbled = false;
+                s.listened = 0.0;
+                s.last_p = 0.0;
+                s.play_ts = unix();
+                let popped = s.queued_next.take();
+                if let Some((ref nt, _)) = popped {
+                    if s.pos + 1 < s.queue.len() {
+                        s.pos += 1;
+                    } else if s.repeat == 1 && s.queue.len() > 1 {
+                        s.pos = 0;
+                    }
+                    s.cur = Some(nt.clone());
+                    s.cur_pos = 0.0;
+                    s.cur_dur = nt.duration as f64;
+                    s.shown_pos = 0.0;
+                }
+                popped
+            });
+            a.set_blending(false);
+            a.set_transition_progress(0.0);
+            if let Some((t, _)) = next_info {
+                let cover = if t.is_local() {
+                    t.cover.clone()
+                } else {
+                    art::hires(&t.cover, BIG)
+                };
+                st(|s| s.cover_url = cover.clone());
+                a.set_has_track(true);
+                a.set_cur_id(t.id.clone().into());
+                a.set_cur_title(t.title.clone().into());
+                a.set_cur_artist(t.artist_line().into());
+                a.set_cur_album(
+                    t.album
+                        .as_ref()
+                        .map(|x| x.1.clone())
+                        .unwrap_or_default()
+                        .into(),
+                );
+                a.set_cur_local(t.is_local());
+                a.set_cur_liked(st(|s| s.liked.contains(&t.id)));
+                a.set_cur_downloaded(st(|s| s.downloaded.contains(&t.id)));
+                a.set_cur_cover(image(&cover, BIG, true));
+                a.set_queue_index(st(|s| s.pos) as i32);
+                a.set_position(0.0);
+                a.set_pos_text("0:00".into());
+                if t.duration > 0 {
+                    a.set_duration(t.duration as f32);
+                    a.set_dur_text(fmt_time(t.duration).into());
+                }
+                load_backdrop(&cover);
+                if !t.is_local() {
+                    ctx().lib.put(&t);
+                }
+                ctx().lib.add_history(&t);
+                mpris_update();
+                lfm_now_playing();
+            }
         }
         Evt::Ended => {
             let (cut, title) = st(|s| {
@@ -2525,6 +2845,50 @@ fn insert_tracks(ui: &AppWindow, v: Vec<Track>, next: bool) {
     });
 }
 
+fn automix_progress() {
+    let prep_queue = st(|s| {
+        let Some(t) = s.cur.clone() else {
+            return None;
+        };
+        let dur = s.cur_dur.max(t.duration as f64);
+        let p = s.last_p;
+        if s.blend
+            && dur > 35.0
+            && (dur - p) <= 25.0
+            && !s.blend_prepped
+        {
+            let next_t = if s.pos + 1 < s.queue.len() {
+                s.queue.get(s.pos + 1).cloned()
+            } else if s.repeat == 1 && s.queue.len() > 1 {
+                s.queue.first().cloned()
+            } else {
+                None
+            };
+            if next_t.is_some() {
+                s.blend_prepped = true;
+            }
+            next_t
+        } else {
+            None
+        }
+    });
+    if let Some(next_t) = prep_queue {
+        let automix = st(|s| s.blend && !s.classic_crossfade);
+        st(|s| s.queued_next = Some((next_t.clone(), String::new())));
+        spawn(async move {
+            if !next_t.is_local() && online() {
+                let _ = ctx().hub.stream(&next_t.id).await;
+            }
+            ctx().player.send(Cmd::QueueNext {
+                id: next_t.id.clone(),
+                source: stream_url(&next_t),
+                automix,
+                gapless: false,
+            });
+        });
+    }
+}
+
 fn start_radio(ui: &AppWindow, t: Track) {
     toast(format!("Starting radio for “{}”", t.title));
     let _ = ui;
@@ -3503,6 +3867,30 @@ fn wire(ui: &AppWindow) {
             maybe_autoplay(ui);
         }
     });
+    on!(on_set_blend, |ui, on: bool| {
+        ui.global::<App>().set_blend(on);
+        ctx()
+            .lib
+            .set_setting("blend", if on { "1" } else { "0" });
+        st(|s| {
+            s.blend = on;
+            if !on {
+                s.blend_prepped = false;
+                s.queued_next = None;
+            }
+        });
+        if !on {
+            ctx().player.send(Cmd::ClearNext);
+            ui.global::<App>().set_transition_kind("".into());
+        }
+    });
+    on!(on_set_classic_crossfade, |ui, on: bool| {
+        ui.global::<App>().set_classic_crossfade(on);
+        ctx()
+            .lib
+            .set_setting("classic_crossfade", if on { "1" } else { "0" });
+        st(|s| s.classic_crossfade = on);
+    });
     on!(on_lastfm_connect, |ui| {
         lfm_connect(ui);
     });
@@ -3617,7 +4005,7 @@ fn main() -> anyhow::Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.8);
     let pw = ui.as_weak();
-    let player = Player::spawn(volume as f64 * 100.0, move |e| {
+    let player = Player::spawn(dir.join("automix-cache"), volume as f64 * 100.0, move |e| {
         let _ = pw.upgrade_in_event_loop(move |ui| on_evt(&ui, e));
     })?;
 
@@ -3648,12 +4036,19 @@ fn main() -> anyhow::Result<()> {
     let warp_on = lib.setting("warp").map(|v| v == "1").unwrap_or(true);
     let dynamic = lib.setting("dynamic").map(|v| v == "1").unwrap_or(true);
     let autoplay = lib.setting("autoplay").map(|v| v == "1").unwrap_or(true);
+    let blend = lib.setting("blend").map(|v| v == "1").unwrap_or(true);
+    let classic_cf = lib
+        .setting("classic_crossfade")
+        .map(|v| v == "1")
+        .unwrap_or(false);
     st(|s| {
         s.liked = lib.liked_set();
         s.downloaded = lib.downloaded_set();
         s.auto_dl = lib.setting("auto_dl").map(|v| v == "1").unwrap_or(false);
         s.dynamic = dynamic;
         s.autoplay = autoplay;
+        s.blend = blend;
+        s.classic_crossfade = classic_cf;
         s.foryou = korimako::reco::load(&ctx().dir);
         s.fresh = korimako::fresh::load(&ctx().dir);
         s.fresh_seen = ctx()
@@ -3669,6 +4064,8 @@ fn main() -> anyhow::Result<()> {
     a.set_warp_enabled(warp_on);
     a.set_dynamic_color(dynamic);
     a.set_autoplay(autoplay);
+    a.set_blend(blend);
+    a.set_classic_crossfade(classic_cf);
     a.set_auto_dl(st(|s| s.auto_dl));
     a.set_glass(lib.setting("glass").map(|v| v == "1").unwrap_or(true));
     a.set_viz_available(has_viz);
